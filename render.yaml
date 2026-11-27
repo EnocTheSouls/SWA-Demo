@@ -1,0 +1,28 @@
+# Config para Render (API + Frontend). Requiere MySQL externo (Railway/PlanetScale).
+# Usa: New -> Blueprint -> selecciona este repo.
+services:
+  - type: web
+    name: swa-demo-api
+    runtime: docker
+    dockerfilePath: ./backend.Dockerfile
+    dockerContext: ./backend
+    envVars:
+      - key: DB_CONNECTION_STRING
+        sync: false
+      - key: Jwt__Key
+        generateValue: true
+      - key: Jwt__Issuer
+        value: swa-demo
+      - key: Jwt__Audience
+        value: swa-demo-aud
+      - key: ASPNETCORE_ENVIRONMENT
+        value: Production
+
+  - type: web
+    name: swa-demo-web
+    runtime: static
+    buildCommand: cd frontend && npm ci && npm run build
+    staticPublishPath: ./frontend/dist
+    envVars:
+      - key: VITE_API_PORT
+        value: "5042"

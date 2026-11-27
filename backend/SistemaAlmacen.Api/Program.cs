@@ -1,0 +1,542 @@
+using Serilog;
+using Serilog.Context;
+using System.Linq;
+using System.Text;
+using System.Threading.RateLimiting;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.IdentityModel.Tokens;
+using MySqlConnector;
+using SistemaAlmacen.Api.Data;
+using SistemaAlmacen.Api.Endpoints;
+using SistemaAlmacen.Api.Models;
+using SistemaAlmacen.Api.Services;
+using SistemaAlmacen.Api.Hubs;
+using SistemaAlmacen.Api.Features.PlanDiario;
+
+
+
+var builder = WebApplication.CreateBuilder(args);
+
+// Configura el logging estructurado con Serilog (consola + enrich).
+builder.Host.UseSerilog((context, services, configuration) =>
+    configuration
+        .ReadFrom.Configuration(context.Configuration)
+        .ReadFrom.Services(services)
+        .Enrich.FromLogContext()
+        .WriteTo.Console());
+
+// Configura la documentación OpenAPI.
+builder.Services.AddOpenApi();
+
+// Registra la conexión y los repositorios.
+builder.Services.AddSingleton<MySqlConnectionFactory>();
+builder.Services.AddScoped<RolRepository>();
+builder.Services.AddScoped<UsuarioRepository>();
+builder.Services.AddScoped<ProyectoRepository>();
+builder.Services.AddScoped<FamiliaRepository>();
+builder.Services.AddScoped<ArnesRepository>();
+builder.Services.AddScoped<ZonaRepository>();
+builder.Services.AddScoped<RackRepository>();
+builder.Services.AddScoped<UbicacionRepository>();
+builder.Services.AddScoped<MaterialRepository>();
+builder.Services.AddScoped<MaterialEstacionRepository>();
+builder.Services.AddScoped<InventarioRepository>();
+builder.Services.AddScoped<EstacionRepository>();
+builder.Services.AddScoped<SolicitudRepository>();
+builder.Services.AddScoped<MovimientoInventarioRepository>();
+builder.Services.AddScoped<ImportacionBomRepository>();
+builder.Services.AddScoped<ImportacionFiveMfRepository>();
+builder.Services.AddScoped<BomRepository>();
+builder.Services.AddScoped<CambioDisenoRepository>();
+builder.Services.AddScoped<CambioDisenoService>();
+builder.Services.AddScoped<BomImportService>();
+builder.Services.AddScoped<PlanDiarioRepository>();
+builder.Services.AddScoped<PlanDiarioPosposicionRepository>();
+builder.Services.AddScoped<FiveMfImportService>();
+builder.Services.AddScoped<BomListExportService>();
+builder.Services.AddScoped<IpsExportService>();
+builder.Services.AddScoped<MaterialBarcodeExportService>();
+builder.Services.AddScoped<AlertaCambioDisenoRepository>();
+builder.Services.AddScoped<EstacionImportService>();
+builder.Services.AddScoped<MaterialStationImportService>();
+builder.Services.AddScoped<MrpRepository>();
+builder.Services.AddScoped<MaterialKitRepository>();
+builder.Services.AddScoped<MaterialKitImportService>();
+builder.Services.AddScoped<PasswordHasher<Usuario>>();
+builder.Services.AddScoped<PasswordService>();
+builder.Services.Configure<JwtSettings>(builder.Configuration.GetSection("Jwt"));
+builder.Services.AddScoped<JwtService>();
+builder.Services.AddScoped<BitacoraRepository>();
+
+// Cache en memoria para catalogos (Paso 9: rendimiento).
+builder.Services.AddMemoryCache();
+builder.Services.AddScoped<CatalogCache>();
+
+
+builder.Services.AddControllers();
+builder.Services.AddProblemDetails();
+
+// Versionado de API: por defecto v1 (no rompe rutas actuales).
+builder.Services.AddApiVersioning(opciones =>
+{
+    opciones.AssumeDefaultVersionWhenUnspecified = true;
+    opciones.DefaultApiVersion = new Microsoft.AspNetCore.Mvc.ApiVersion(1, 0);
+    opciones.ReportApiVersions = true;
+});
+
+builder.Services.AddSignalR();
+builder.Services.AddAuthorization(opciones =>
+{
+    // Politica: solo administradores.
+    opciones.AddPolicy(
+        "Admin",
+        policy => policy.RequireRole("ADMINISTRADOR"));
+
+    // Politica: roles operativos (surtido, produccion, materiales, supervisor).
+    opciones.AddPolicy(
+        "Operativo",
+        policy => policy.RequireRole(
+            "ADMINISTRADOR",
+            "SUPERVISOR",
+            "MATERIALISTA",
+            "PRODUCCION",
+            "SURTIDOR"));
+
+    // Politica: cualquier rol autenticado (incluye CONSULTA).
+    opciones.AddPolicy(
+        "Lectura",
+        policy => policy.RequireAuthenticatedUser());
+});
+
+// Health checks para monitoreo (orquestadores, uptime, alertas).
+builder.Services.AddHealthChecks().AddCheck(
+    "api",
+    () => Microsoft.Extensions.Diagnostics.HealthChecks.HealthCheckResult.Healthy("API OK"));
+
+// Limita el tamano maximo de las solicitudes (15 MB)
+builder.WebHost.ConfigureKestrel(
+    opciones =>
+    {
+        opciones.Limits.MaxRequestBodySize =
+            15 * 1024 * 1024;
+    }
+);
+
+// Limite de intentos de inicio de sesion por IP.
+builder.Services.AddRateLimiter(
+    opciones =>
+    {
+        opciones.AddFixedWindowLimiter(
+            "login",
+            config =>
+            {
+                config.PermitLimit = 5;
+                config.Window =
+                    TimeSpan.FromMinutes(1);
+                config.QueueLimit = 0;
+                config.AutoReplenishment = true;
+            }
+        );
+
+        opciones.RejectionStatusCode =
+            StatusCodes.Status429TooManyRequests;
+    }
+);
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy(
+        "FrontendRed",
+        policy =>
+        {
+            if (builder.Environment.IsDevelopment())
+            {
+                policy
+                    .SetIsOriginAllowed(origin =>
+                    {
+                        if (
+                            !Uri.TryCreate(
+                                origin,
+                                UriKind.Absolute,
+                                out var uri
+                            )
+                        )
+                        {
+                            return false;
+                        }
+
+                        var hostPermitido =
+                            uri.IsLoopback ||
+                            uri.Host.StartsWith(
+                                "172.30.83.",
+                                StringComparison.Ordinal
+                            );
+
+                        var puertoPermitido =
+                            uri.Port == 5173 ||
+                            uri.Port == 5174;
+
+                        return
+                            uri.Scheme == Uri.UriSchemeHttp &&
+                            hostPermitido &&
+                            puertoPermitido;
+                    })
+                    .AllowAnyHeader()
+                    .AllowAnyMethod()
+                    .AllowCredentials();
+            }
+            else
+            {
+                policy
+                    .WithOrigins(
+                        "https://swa.empresa.com"
+                    )
+                    .AllowAnyHeader()
+                    .AllowAnyMethod()
+                    .AllowCredentials();
+            }
+        }
+    );
+});
+
+
+
+var jwtKey = builder.Configuration["Jwt:Key"]
+    ?? throw new InvalidOperationException(
+        "No se encontró la clave JWT."
+    );
+
+// Obtiene el emisor autorizado.
+var jwtIssuer = builder.Configuration["Jwt:Issuer"]
+    ?? throw new InvalidOperationException(
+        "No se encontró el emisor JWT."
+    );
+
+// Obtiene la audiencia autorizada.
+var jwtAudience = builder.Configuration["Jwt:Audience"]
+    ?? throw new InvalidOperationException(
+        "No se encontró la audiencia JWT."
+    );
+
+// Configura la validación de los tokens recibidos.
+builder.Services
+    .AddAuthentication(
+        JwtBearerDefaults.AuthenticationScheme
+    )
+    .AddJwtBearer(options =>
+    {
+        
+        options.TokenValidationParameters =
+            new TokenValidationParameters
+            {
+                ValidateIssuer = true,
+                ValidateAudience = true,
+                ValidateLifetime = true,
+                ValidateIssuerSigningKey = true,
+
+                ValidIssuer = jwtIssuer,
+                ValidAudience = jwtAudience,
+
+                IssuerSigningKey =
+                    new SymmetricSecurityKey(
+                        Encoding.UTF8.GetBytes(jwtKey)
+                    ),
+
+                // Rechaza el token inmediatamente al vencer.
+                ClockSkew = TimeSpan.Zero
+            };
+        options.Events =
+new JwtBearerEvents
+{
+    OnMessageReceived =
+        context =>
+        {
+            var accessToken =
+                context.Request.Query[
+                    "access_token"
+                ];
+
+            var path =
+                context.HttpContext
+                    .Request
+                    .Path;
+
+            if (
+                !string.IsNullOrWhiteSpace(
+                    accessToken
+                ) &&
+                path.StartsWithSegments(
+                    "/hubs/notificaciones"
+                )
+            )
+            {
+                context.Token =
+                    accessToken;
+            }
+
+            return Task.CompletedTask;
+        }
+};
+    });
+
+var app = builder.Build();
+
+// Registra un ID de correlacion por request y lo propaga al log.
+app.Use(async (context, next) =>
+{
+    var correlationId =
+        context.Request.Headers["X-Correlation-Id"].FirstOrDefault()
+        ?? Guid.NewGuid().ToString("N");
+
+    context.Response.Headers["X-Correlation-Id"] = correlationId;
+
+    using (LogContext.PushProperty("CorrelationId", correlationId))
+    {
+        await next();
+    }
+});
+
+// Log de cada request (metodo, ruta, codigo y latencia).
+app.UseSerilogRequestLogging();
+
+// En produccion, cualquier excepcion no controlada
+// devuelve un mensaje generico sin exponer detalles
+// internos (SQL, rutas, etc.). El detalle se registra
+// en la consola del servidor.
+if (!app.Environment.IsDevelopment())
+{
+    app.UseExceptionHandler(
+        errorApp =>
+        {
+            errorApp.Run(
+                async context =>
+                {
+                    context.Response.StatusCode =
+                        StatusCodes
+                            .Status500InternalServerError;
+
+                    context.Response.ContentType =
+                        "application/json";
+
+                    await context.Response
+                        .WriteAsJsonAsync(
+                            new
+                            {
+                                title =
+                                    "Ocurrio un error interno.",
+
+                                statusCode =
+                                    StatusCodes
+                                        .Status500InternalServerError
+                            }
+                        );
+                }
+            );
+        }
+    );
+}
+
+// Permite que React y SignalR
+// se conecten con la API.
+app.UseCors(
+    "FrontendRed"
+);
+
+
+if (app.Environment.IsDevelopment())
+{
+    app.MapOpenApi();
+}
+
+
+// Redirige las solicitudes HTTP hacia HTTPS
+// solo en produccion (evita romper el entorno de desarrollo).
+if (!app.Environment.IsDevelopment())
+{
+    app.UseHttpsRedirection();
+}
+
+// Activa la validacion de identidad y permisos.
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
+
+// Verifica que la API esté funcionando.
+app.MapGet("/", () => Results.Ok(new
+{
+    aplicacion = "Sistema de Gestión de Almacén",
+    estado = "API funcionando"
+}));
+
+// Endpoint de salud para monitoreo.
+app.MapHealthChecks("/health");
+
+// Verifica temporalmente la conexión con MySQL.
+app.MapGet(
+    "/api/database/test",
+    async (MySqlConnectionFactory connectionFactory) =>
+    {
+        try
+        {
+            await using var connection =
+                connectionFactory.CreateConnection();
+
+            await connection.OpenAsync();
+
+            await using var command =
+                connection.CreateCommand();
+
+            command.CommandText = """
+                SELECT
+                    DATABASE() AS base_datos,
+                    CURRENT_USER() AS usuario_actual,
+                    VERSION() AS version_mysql;
+                """;
+
+            await using var reader =
+                await command.ExecuteReaderAsync();
+
+            if (!await reader.ReadAsync())
+            {
+                return Results.Problem(
+                    title: "Consulta sin resultados",
+                    detail:
+                        "MySQL no devolvió información de la conexión.",
+                    statusCode:
+                        StatusCodes.Status500InternalServerError
+                );
+            }
+
+            return Results.Ok(new
+            {
+                estado = "Conexión exitosa",
+                baseDatos = reader.GetString("base_datos"),
+                usuarioActual =
+                    reader.GetString("usuario_actual"),
+                versionMySql =
+                    reader.GetString("version_mysql")
+            });
+        }
+        catch (MySqlException)
+        {
+            return Results.Problem(
+                title: "Error de conexión con MySQL",
+                detail:
+                    "No fue posible conectar con la base de datos.",
+                statusCode:
+                    StatusCodes.Status500InternalServerError
+            );
+        }
+    }
+).RequireAuthorization("Admin");
+
+// Devuelve información del usuario autenticado.
+app.MapGet(
+    "/api/auth/me",
+    (HttpContext context) =>
+    {
+        var usuario = context.User.Identity?.Name;
+
+        var claims = context.User.Claims
+            .Select(claim => new
+            {
+                tipo = claim.Type,
+                valor = claim.Value
+            })
+            .ToList();
+
+        return Results.Ok(new
+        {
+            autenticado =
+                context.User.Identity?.IsAuthenticated ?? false,
+            usuario,
+            claims
+        });
+    }
+).RequireAuthorization();
+
+app.MapGet(
+    "/api/importaciones-5mf/{idImportacion:long}/errores",
+    async (
+        long idImportacion,
+        ImportacionFiveMfRepository repository
+    ) =>
+    {
+    var errores =
+        await repository.ObtenerErroresAsync(
+            idImportacion
+        );
+
+    return Results.Ok(errores);
+}).RequireAuthorization();
+
+app.MapGet(
+"/api/bitacora",
+async (
+    BitacoraRepository repository
+) =>
+{
+    return Results.Ok(
+        await repository.ObtenerAsync()
+    );
+}).RequireAuthorization();
+
+/* app.MapGet(
+"/api/bitacora/5mf",
+async (
+    BitacoraRepository repository
+) =>
+{
+    return Results.Ok(
+        await repository
+            .ObtenerPorAccionAsync(
+                "IMPORTACION_5MF"
+            )
+    );
+});
+
+app.MapGet(
+"/api/bitacora/5mf/errores",
+async (
+    BitacoraRepository repository
+) =>
+{
+    return Results.Ok(
+        await repository
+            .ObtenerPorAccionAsync(
+                "ERROR_5MF"
+            )
+    );
+}); */
+// Registra LISA DE las rutas de la aplicación.
+app.MapRolEndpoints();
+app.MapUsuarioEndpoints();
+app.MapAuthEndpoints();
+app.MapProyectoEndpoints();
+app.MapFamiliaEndpoints();
+app.MapArnesEndpoints();
+app.MapZonaEndpoints();
+app.MapRackEndpoints();
+app.MapUbicacionEndpoints();
+app.MapMaterialEndpoints();
+app.MapInventarioEndpoints();
+app.MapEstacionEndpoints();
+app.MapSolicitudEndpoints();
+app.MapMovimientoInventarioEndpoints();
+app.MapBomImportEndpoints();
+app.MapFiveMfImportEndpoints();
+app.MapBomListEndpoints();
+app.MapIpsExportEndpoints();
+app.MapMaterialBarcodeExportEndpoints();
+app.MapGroup("/api").MapAlertaCambioDisenoEndpoints();
+app.MapControllers();
+app.MapMaterialStationImportEndpoints();
+app.MapMrpEndpoints();
+app.MapMaterialKitEndpoints();
+app.MapSurtidoMrpEndpoints();
+app.MapPlanDiarioEndpoints();
+app.MapPlanDiarioPosposicionEndpoints();
+
+app.MapHub<NotificacionHub>("/hubs/notificaciones");
+app.Run();

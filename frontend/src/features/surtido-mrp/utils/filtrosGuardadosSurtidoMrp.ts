@@ -1,0 +1,85 @@
+export const SURTIDO_MRP_FILTROS_KEY =
+    "surtido_mrp_filtros";
+
+export interface FiltrosGuardadosSurtidoMrp {
+    fecha: string;
+    proyecto: string;
+    familia: string;
+    idArnes: string;
+    busqueda: string;
+    recepcionPics: string;
+}
+// Recupera los filtros usados anteriormente
+// y valida que tengan el formato esperado.
+export function obtenerFiltrosGuardados():
+    FiltrosGuardadosSurtidoMrp {
+    const filtrosPredeterminados:
+        FiltrosGuardadosSurtidoMrp = {
+        fecha: "",
+        proyecto: "",
+        familia: "",
+        idArnes: "",
+        busqueda: "",
+        recepcionPics: "",
+    };
+
+    try {
+        const filtrosJson =
+            localStorage.getItem(
+                SURTIDO_MRP_FILTROS_KEY
+            );
+
+        if (!filtrosJson) {
+            return filtrosPredeterminados;
+        }
+
+        const filtros =
+            JSON.parse(
+                filtrosJson
+            ) as Partial<
+                FiltrosGuardadosSurtidoMrp
+            >;
+
+        return {
+            fecha:
+                typeof filtros.fecha === "string"
+                    ? filtros.fecha
+                    : "",
+
+            proyecto:
+                typeof filtros.proyecto === "string"
+                    ? filtros.proyecto
+                    : "",
+
+            familia:
+                typeof filtros.familia === "string"
+                    ? filtros.familia
+                    : "",
+
+            idArnes:
+                typeof filtros.idArnes === "string"
+                    ? filtros.idArnes
+                    : "",
+
+            busqueda:
+                typeof filtros.busqueda === "string"
+                    ? filtros.busqueda
+                    : "",
+
+
+
+
+            recepcionPics:
+                typeof filtros.recepcionPics ===
+                    "string"
+                    ? filtros.recepcionPics
+                    : "",
+        };
+    } catch {
+        localStorage.removeItem(
+            SURTIDO_MRP_FILTROS_KEY
+        );
+
+        return filtrosPredeterminados;
+    }
+}

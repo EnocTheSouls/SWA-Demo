@@ -1,0 +1,44 @@
+services:
+  db:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: demo_root
+      MYSQL_DATABASE: almacen_db
+      MYSQL_USER: almacen_app
+      MYSQL_PASSWORD: demo_app
+    ports:
+      - "3307:3306"
+    volumes:
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-pdemo_root"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: ../backend.Dockerfile
+    environment:
+      DB_CONNECTION_STRING: "Server=db;Port=3306;Database=almacen_db;User ID=almacen_app;Password=demo_app;"
+      Jwt__Key: "clave_demo_super_larga_0123456789_abcdefghij"
+      Jwt__Issuer: "swa-demo"
+      Jwt__Audience: "swa-demo-aud"
+      ASPNETCORE_ENVIRONMENT: Production
+    ports:
+      - "5042:5042"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: ../frontend.Dockerfile
+    environment:
+      VITE_API_PORT: "5042"
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
